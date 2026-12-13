@@ -191,13 +191,44 @@ jobs:
         if: steps.pz.outputs.have != '1' && steps.pz_cache.outputs.cache-hit != 'true'
         continue-on-error: true
         run: |
-          pip install --quiet zstandard || true
-          python3 "$BD/scripts/generate_puzzles.py" \
-            --out "$BD/app/src/main/assets/puzzles.db" \
-            --lessons-out "$BD/app/src/main/java/com/vila/chess/game/LessonLichessData.kt" \
-            --count 300000 \
-            || echo "⚠️ Không tạo được puzzles.db — app dùng bộ câu đố dự phòng"
+          set -o pipefail
+          pip install --quiet zstandard || sudo apt-get install -y --no-install-recommends zstd || true
+          # Thử tối đa 2 lần (mạng CI đôi khi đứt giữa file ~300 MB); script cũng tự thử tải lại 4 lần.
+          for TRY in 1 2; do
+            python3 "$BD/scripts/generate_puzzles.py" \
+              --out "$BD/app/src/main/assets/puzzles.db" \
+              --lessons-out "$BD/app/src/main/java/com/vila/chess/game/LessonLichessData.kt" \
+              --count 300000 2>&1 | tee "$RUNNER_TEMP/puzzles.log" && break
+            echo "⚠️ Lần $TRY tạo puzzles.db lỗi"; sleep 10
+          done
           if [ -s "$BD/app/src/main/assets/puzzles.db" ]; then echo "made=1" >> "$GITHUB_OUTPUT"; fi
+
+      # Báo RÕ app sẽ dùng câu đố Lichess đầy đủ hay bộ dự phòng nhỏ (bộ dự phòng chỉ có vài chục câu, lặp lại).
+      - name: Puzzles — kết quả (puzzles.db thật hay bộ dự phòng)
+        if: always()
+        run: |
+          DB="$BD/app/src/main/assets/puzzles.db"
+          if [ -s "$DB" ]; then
+            python3 - "$DB" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import sqlite3, sys
+          con = sqlite3.connect(sys.argv[1])
+          n, lo, hi = con.execute("SELECT COUNT(*), MIN(rating), MAX(rating) FROM puzzles").fetchone()
+          def mate_pct(a, b):
+              rows = con.execute("SELECT themes FROM puzzles WHERE id BETWEEN ? AND ?", (a, b)).fetchall()
+              m = sum(1 for (t,) in rows if "mate" in (t or "").split() or (t or "").find("mateIn") >= 0)
+              return m * 100 // max(1, len(rows))
+          print("## 🧩 Câu đố")
+          print(f"✅ **puzzles.db thật**: {n:,} câu · rating {lo}–{hi}")
+          print(f"- Chiếu hết ở 500 level đầu: {mate_pct(1, 500)}% · ở level 5.000–5.500: {mate_pct(5000, 5500)}%")
+          PY
+          else
+            echo "::warning title=Câu đố::Không có puzzles.db — APK sẽ dùng bộ câu đố DỰ PHÒNG (vài chục câu, lặp lại). Xem log bước 'Generate puzzles.db'."
+            {
+              echo "## 🧩 Câu đố"
+              echo "⚠️ **Không tạo được puzzles.db** → app dùng bộ dự phòng nhỏ. Mở log bước *Generate puzzles.db* để xem lỗi."
+              [ -f "$RUNNER_TEMP/puzzles.log" ] && { echo '```'; tail -15 "$RUNNER_TEMP/puzzles.log"; echo '```'; }
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Puzzles — lưu cache
         if: steps.pz_gen.outputs.made == '1'
